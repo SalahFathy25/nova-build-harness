@@ -1,0 +1,78 @@
+name: Nova app build
+
+# Public harness repo. No product code lives here: this file only wakes the
+# build worker on a runner. The app code stays in the private repository.
+#
+# Triggers: workflow_dispatch (manual) and repository_dispatch (the platform
+# console calls it when a build is queued). Never pull_request - anyone can
+# open a pull request on a public repository, and a PR must never reach the
+# runner.
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [nova-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out the private source
+        uses: actions/checkout@v4
+        with:
+          repository: SalahFathy25/Nova_Store
+          ref: main
+          ssh-key: ${{ secrets.NOVA_STORE_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: JDK (keytool creates and reads the release keystore)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Toolchain check
+        run: |
+          flutter --version
+          java -version
+          keytool -help 2>&1 | Select-Object -First 1
+
+      - name: Run one queued build
+        working-directory: src
+        env:
+          NOVA_ADMIN_EMAIL: ${{ secrets.NOVA_ADMIN_EMAIL }}
+          NOVA_ADMIN_PASSWORD: ${{ secrets.NOVA_ADMIN_PASSWORD }}
+          NOVA_KEY_BACKUP_PASSPHRASE: ${{ secrets.NOVA_KEY_BACKUP_PASSPHRASE }}
+          NOVA_CI: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # The worker's log carries brand names and package ids, and this
+          # run's log is public. It goes to a file, never to the console; the
+          # readable copy reaches the private console through the API.
+          .\scripts\build_agent.ps1 -Email $env:NOVA_ADMIN_EMAIL -Password $env:NOVA_ADMIN_PASSWORD -Once -Quiet *> "$env:RUNNER_TEMP\worker.log"
+          $workerLog = Get-Content "$env:RUNNER_TEMP\worker.log" -Raw -ErrorAction SilentlyContinue
+          if ($workerLog -match 'JOB FAILED') {
+            Write-Host 'The build failed. Open the platform console for the step and the reason.'
+            exit 1
+          }
+          if ($workerLog -match 'no signing backup') {
+            Write-Host 'Stopped: the brand has no signing-key backup, so a build here would create a new key and break its updates.'
+            exit 1
+          }
+          Write-Host 'Worker finished. The console shows the job state, artifacts and log.'
