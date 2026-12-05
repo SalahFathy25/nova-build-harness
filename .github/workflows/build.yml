@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 240
     steps:
       - name: Check out the private source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: SalahFathy25/Nova_Store
           ref: main
@@ -42,7 +42,7 @@ jobs:
           cache: true
 
       - name: JDK (keytool creates and reads the release keystore)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -65,14 +65,27 @@ jobs:
           # The worker's log carries brand names and package ids, and this
           # run's log is public. It goes to a file, never to the console; the
           # readable copy reaches the private console through the API.
-          .\scripts\build_agent.ps1 -Email $env:NOVA_ADMIN_EMAIL -Password $env:NOVA_ADMIN_PASSWORD -Once -Quiet *> "$env:RUNNER_TEMP\worker.log"
-          $workerLog = Get-Content "$env:RUNNER_TEMP\worker.log" -Raw -ErrorAction SilentlyContinue
-          if ($workerLog -match 'JOB FAILED') {
+          $log = "$env:RUNNER_TEMP\worker.log"
+          .\scripts\build_agent.ps1 -Email $env:NOVA_ADMIN_EMAIL -Password $env:NOVA_ADMIN_PASSWORD -Once -Quiet *> $log
+
+          # A terminating error inside the worker does not fail this step by
+          # itself, so the step proves the worker finished instead of trusting
+          # the exit code. Nothing from the log is printed: it names brands.
+          $text = Get-Content $log -Raw -ErrorAction SilentlyContinue
+          if (-not $text) {
+            Write-Host 'The worker wrote nothing at all. Open the platform console.'
+            exit 1
+          }
+          if ($text -match 'no signing backup') {
+            Write-Host 'Stopped: this brand has no signing-key backup, so a build here would create a new key and break its updates.'
+            exit 1
+          }
+          if ($text -match 'JOB FAILED') {
             Write-Host 'The build failed. Open the platform console for the step and the reason.'
             exit 1
           }
-          if ($workerLog -match 'no signing backup') {
-            Write-Host 'Stopped: the brand has no signing-key backup, so a build here would create a new key and break its updates.'
+          if ($text -notmatch 'agent stopped after') {
+            Write-Host 'The worker did not finish. Open the platform console for the reason.'
             exit 1
           }
-          Write-Host 'Worker finished. The console shows the job state, artifacts and log.'
+          Write-Host 'Worker finished. The platform console shows the job state, artifacts and log.'
