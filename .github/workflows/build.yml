@@ -1,0 +1,98 @@
+name: Nova app build
+
+# Public harness repo. No product code lives here: this file only wakes the
+# build worker on a runner. The app code stays in the private repository.
+#
+# Triggers: workflow_dispatch (manual) and repository_dispatch (the platform
+# console calls it when a build is queued). Never pull_request - anyone can
+# open a pull request on a public repository, and a PR must never reach the
+# runner.
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [nova-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nova-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      # The Flutter action unpacks its SDK with unzip through bash, and the
+      # Windows image does not ship it: on 11 Dec both runs died here with
+      # «unzip: command not found» before Flutter existed. Installing it is the
+      # whole fix, and it keeps the worker on the PowerShell it is written in.
+      - name: unzip, which the Flutter setup needs on Windows
+        run: choco install unzip -y --no-progress
+
+      - name: Check out the private source
+        uses: actions/checkout@v5
+        with:
+          repository: SalahFathy25/Nova_Store
+          ref: main
+          ssh-key: ${{ secrets.NOVA_STORE_DEPLOY_KEY }}
+          persist-credentials: false
+          fetch-depth: 1
+          path: src
+
+      - name: Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: JDK (keytool creates and reads the release keystore)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Toolchain check
+        run: |
+          flutter --version
+          java -version
+          keytool -help 2>&1 | Select-Object -First 1
+
+      - name: Run one queued build
+        working-directory: src
+        env:
+          NOVA_ADMIN_EMAIL: ${{ secrets.NOVA_ADMIN_EMAIL }}
+          NOVA_ADMIN_PASSWORD: ${{ secrets.NOVA_ADMIN_PASSWORD }}
+          NOVA_KEY_BACKUP_PASSPHRASE: ${{ secrets.NOVA_KEY_BACKUP_PASSPHRASE }}
+          NOVA_CI: '1'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # The worker's log carries brand names and package ids, and this
+          # run's log is public. It goes to a file, never to the console; the
+          # readable copy reaches the private console through the API.
+          $log = "$env:RUNNER_TEMP\worker.log"
+          .\scripts\build_agent.ps1 -Email $env:NOVA_ADMIN_EMAIL -Password $env:NOVA_ADMIN_PASSWORD -Once -Quiet *> $log
+
+          # A terminating error inside the worker does not fail this step by
+          # itself, so the step proves the worker finished instead of trusting
+          # the exit code. Nothing from the log is printed: it names brands.
+          $text = Get-Content $log -Raw -ErrorAction SilentlyContinue
+          if (-not $text) {
+            Write-Host 'The worker wrote nothing at all. Open the platform console.'
+            exit 1
+          }
+          if ($text -match 'no signing backup') {
+            Write-Host 'Stopped: this brand has no signing-key backup, so a build here would create a new key and break its updates.'
+            exit 1
+          }
+          if ($text -match 'JOB FAILED') {
+            Write-Host 'The build failed. Open the platform console for the step and the reason.'
+            exit 1
+          }
+          if ($text -notmatch 'agent stopped after') {
+            Write-Host 'The worker did not finish. Open the platform console for the reason.'
+            exit 1
+          }
+          Write-Host 'Worker finished. The platform console shows the job state, artifacts and log.'
